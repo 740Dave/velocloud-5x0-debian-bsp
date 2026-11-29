@@ -1111,8 +1111,9 @@ class TestPackageBuild(unittest.TestCase):
         t = read(os.path.join(SRC, "fan/velo5x0-fan"))
         self.assertIn("DriveReader(DriveSource(), log=log)", t)
         self.assertIn("drive_fn=reader.poll", t)
-        self.assertEqual(read(os.path.join(SRC, "VERSION")).strip(), "0.5.1")
+        self.assertEqual(read(os.path.join(SRC, "VERSION")).strip(), "0.5.2")
         self.assertIn("## 0.5.1", read(os.path.join(SRC, "CHANGELOG.md")))
+        self.assertIn("## 0.5.2", read(os.path.join(SRC, "CHANGELOG.md")))
 
     def test_shell_script_syntax(self):
         r = subprocess.run(["sh", "-n", os.path.join(SRC, "packaging/build-debs.sh")], capture_output=True, text=True)

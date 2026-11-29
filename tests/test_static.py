@@ -31,6 +31,7 @@ KBUILD = os.path.join(SRC, "kernel-build/velo5x0-kernel-build")
 P230 = os.path.join(SRC, "kernel-build/patches/230-dsa-pdata-own-tree.patch")
 P200 = os.path.join(SRC, "dkms/igb-vc/patches/200-igb-velocloud-edge5x0.patch")
 P201 = os.path.join(SRC, "dkms/igb-vc/patches/201-velo5x0-bsp-ext-mdio-bus-name.patch")
+P202 = os.path.join(SRC, "dkms/igb-vc/patches/202-velo5x0-bsp-downshift-renegotiate-once.patch")
 FAN = os.path.join(SRC, "fan/velo5x0-fan")
 GUARD = os.path.join(SRC, "kernel/velo5x0-kernel-guard")
 REQS = os.path.join(SRC, "docs", "REQUIREMENTS.md")
@@ -109,7 +110,7 @@ class Test7ForbiddenWrites(unittest.TestCase):
         self.assertRegex(body, r"if \(bound\) \{[^}]*goto out;")
 
     def test_igb_glue_touches_no_gpio_or_i2c(self):
-        for p in (P200, P201):
+        for p in (P200, P201, P202):
             added = "\n".join(l[1:] for l in read(p).splitlines() if l.startswith("+") and not l.startswith("+++"))
             self.assertNotRegex(added, r"\bout[bwl]\s*\(|i2c_smbus|i2c_transfer|gpiod_")
 
@@ -248,7 +249,7 @@ class TestGpioShadow(unittest.TestCase):
 class TestIgbPatchedSource(unittest.TestCase):
     """0.3.1: the patched igb never reaches the mutex-protected external MDIO
     bus from atomic context checked on the source that
-    dkms builds: pristine Debian igb + patch 200 + patch 201."""
+    dkms builds: pristine Debian igb + patch 200 + patch 201 (+ 202 since 0.5.2)."""
 
     PHY_CALLS = re.compile(r"\b(igb_read_phy_reg|igb_write_phy_reg|igb_get_phy_info|phy\.ops\.(read|write)_reg)\s*\(")
 
@@ -259,7 +260,7 @@ class TestIgbPatchedSource(unittest.TestCase):
         if not shutil.which("patch"):
             raise unittest.SkipTest("no patch(1)")
         shutil.copytree(os.path.join(SRC, "dkms/igb-vc/drivers"), os.path.join(cls.td.name, "drivers"))
-        for pf in (P200, P201):
+        for pf in (P200, P201, P202):
             with open(pf, "rb") as f:
                 r = subprocess.run(["patch", "-s", "-p1", "-d", cls.td.name], stdin=f, capture_output=True)
             assert r.returncode == 0, r.stdout + r.stderr
@@ -311,6 +312,50 @@ class TestIgbPatchedSource(unittest.TestCase):
             for callee in re.findall(r"\b(igb_\w+)\s*\(", region):
                 if callee in self.fmain:
                     self.assertNotRegex(self.fmain[callee], self.PHY_CALLS, "%s under %s" % (callee, lock))
+
+
+    # ---- 0.5.2, patch 202: one renegotiation after a downshift (VBSP-REQ-2)
+    def test_dkms_applies_202_after_201(self):
+        conf = read(os.path.join(SRC, "dkms/igb-vc/dkms.conf"))
+        self.assertIn('PATCH[1]="201-velo5x0-bsp-ext-mdio-bus-name.patch"', conf)
+        self.assertIn('PATCH[2]="202-velo5x0-bsp-downshift-renegotiate-once.patch"', conf)
+        self.assertLess(conf.index("PATCH[1]"), conf.index("PATCH[2]"))
+
+    def test_retry_only_on_extphy_downshift_with_1000fd_partner(self):
+        b = self.fvc["igb_vc_downshift_retry"]
+        self.assertIn("dev_spec->vc_role != IGB_VC_ROLE_EXTPHY || !hw->phy.speed_downgraded", b)
+        self.assertIn("if (dev_spec->vc_ds_retried)", b)
+        self.assertIn("PHY_1000T_STATUS, &lp1000", b)
+        self.assertIn("!(lp1000 & IGB_VC_SR_1000T_LP_FD_CAPS)", b)
+        self.assertIn("#define IGB_VC_SR_1000T_LP_FD_CAPS\t0x0800", self.vc)
+        # the guard flag is set before the PHY write, and the write is the only one
+        self.assertLess(b.index("dev_spec->vc_ds_retried = true;"), b.index("phy.ops.write_reg("))
+        self.assertEqual(b.count("phy.ops.write_reg("), 1)
+        self.assertIn("MII_CR_RESET | MII_CR_AUTO_NEG_EN | MII_CR_RESTART_AUTO_NEG", b)
+        self.assertIn('"vc: downshift with 1000-capable partner; renegotiating once\\n"', b)
+        # downshift is never turned off
+        self.assertNotIn("M88E1000_PSCR_DOWNSHIFT", self.vc)
+
+    def test_watchdog_retry_skips_carrier_on(self):
+        w = self.fmain["igb_watchdog_task"]
+        i = w.index('"Link Speed was downgraded by SmartSpeed\\n"')
+        self.assertIn("if (igb_vc_downshift_retry(adapter))\n\t\t\t\t\tgoto vc_renegotiating;", w[i:i + 400])
+        self.assertLess(i, w.index("netif_carrier_on(netdev);"))
+        self.assertLess(w.index("netif_carrier_on(netdev);"), w.index("vc_renegotiating:"))
+        self.assertLess(w.index("vc_renegotiating:"), w.index("igb_update_stats(adapter);"))
+        self.assertEqual(w.count("igb_vc_downshift_retry("), 1)
+
+    def test_flag_rearmed_only_by_link_loss_down_or_timeout(self):
+        w = self.fmain["igb_watchdog_task"]
+        e = w.index("} else {\n\t\t/* velo5x0-bsp (202)")
+        self.assertIn("igb_vc_downshift_nolink(adapter);", w[e:e + 200])
+        n = self.fvc["igb_vc_downshift_nolink"]
+        self.assertIn("netif_carrier_ok(adapter->netdev) ||", n)
+        self.assertIn("time_after(jiffies, dev_spec->vc_ds_retry_at + IGB_VC_DS_NOLINK_REARM)", n)
+        self.assertIn("#define IGB_VC_DS_NOLINK_REARM\t\t(20 * HZ)", self.vc)
+        self.assertIn("hw->dev_spec._82575.vc_ds_retried = false;", self.fmain["igb_down"])
+        clears = [m.start() for m in re.finditer(r"vc_ds_retried = false;", self.main + self.vc)]
+        self.assertEqual(len(clears), 2)   # igb_down and igb_vc_downshift_nolink, nowhere else
 
 
 class Test8Provenance(unittest.TestCase):

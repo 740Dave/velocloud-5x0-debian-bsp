@@ -1,0 +1,167 @@
+velo5x0-bsp local change to igb (applied after patches 200 and 201), 0.5.2
+  licence:   GPL-2.0, as the files it changes
+  why:       seen on an Edge 520, GE2, 2026-11-29: the 88E1514 downshifts to
+             100 on the first link attempt after 60 s or more without link,
+             with a partner that offers 1000BASE-T full; one renegotiation
+             (ethtool -r) gives 1000/full.
+  changes:   (1) igb_watchdog_task: when igb reports a downshift ("Link Speed
+             was downgraded by SmartSpeed") on an external-PHY port
+             (vc_role == IGB_VC_ROLE_EXTPHY) and PHY reg 10 bit 11 shows the
+             partner is 1000BASE-T full capable, soft-reset the PHY once
+             (autonegotiation restarts, PHY settings kept, downshift stays
+             enabled), log "vc: downshift with 1000-capable partner;
+             renegotiating once", and leave the carrier down for this pass;
+             (2) a per-adapter flag (dev_spec._82575.vc_ds_retried) allows one
+             such retry per link-up: it is set when the retry is issued and
+             cleared only on a real link loss (carrier was up), in igb_down,
+             or after 20 s with no link at all following the retry, so it
+             cannot loop; a 2-pair cable downshifts again and links at 100.
+
+diff -ruN a/drivers/net/ethernet/intel/igb/e1000_hw.h b/drivers/net/ethernet/intel/igb/e1000_hw.h
+--- a/drivers/net/ethernet/intel/igb/e1000_hw.h	2026-11-29 13:35:12.635629743 -0800
++++ b/drivers/net/ethernet/intel/igb/e1000_hw.h	2026-11-29 13:35:36.445922658 -0800
+@@ -521,6 +521,9 @@
+ 	u8 vc_role;
+ 	struct mii_bus *vc_mii;		/* I354 MDIO master exported as mii_bus */
+ 	struct mii_bus *vc_ext_bus;	/* external bus carrying this port's PHY */
++	/* velo5x0-bsp (202): one renegotiation per link-up after a downshift */
++	bool vc_ds_retried;
++	unsigned long vc_ds_retry_at;	/* jiffies when it was issued */
+ };
+ 
+ struct e1000_hw {
+diff -ruN a/drivers/net/ethernet/intel/igb/igb.h b/drivers/net/ethernet/intel/igb/igb.h
+--- a/drivers/net/ethernet/intel/igb/igb.h	2026-11-29 13:35:12.652140468 -0800
++++ b/drivers/net/ethernet/intel/igb/igb.h	2026-11-29 13:35:36.446111277 -0800
+@@ -724,6 +724,8 @@
+ int igb_open(struct net_device *netdev);
+ int igb_vc_mii_register(struct igb_adapter *adapter);
+ void igb_vc_mii_unregister(struct igb_adapter *adapter);
++bool igb_vc_downshift_retry(struct igb_adapter *adapter);
++void igb_vc_downshift_nolink(struct igb_adapter *adapter);
+ int igb_close(struct net_device *netdev);
+ int igb_up(struct igb_adapter *);
+ void igb_down(struct igb_adapter *);
+diff -ruN a/drivers/net/ethernet/intel/igb/igb_main.c b/drivers/net/ethernet/intel/igb/igb_main.c
+--- a/drivers/net/ethernet/intel/igb/igb_main.c	2026-11-29 13:35:12.658355562 -0800
++++ b/drivers/net/ethernet/intel/igb/igb_main.c	2026-11-29 13:35:36.448503535 -0800
+@@ -2160,6 +2160,8 @@
+ 
+ 	netif_carrier_off(netdev);
+ 	netif_tx_stop_all_queues(netdev);
++	/* velo5x0-bsp (202): the next link-up may renegotiate once again */
++	hw->dev_spec._82575.vc_ds_retried = false;
+ 
+ 	/* disable transmits in the hardware */
+ 	tctl = rd32(E1000_TCTL);
+@@ -5588,8 +5590,15 @@
+ 
+ 			/* check if SmartSpeed worked */
+ 			igb_check_downshift(hw);
+-			if (phy->speed_downgraded)
++			if (phy->speed_downgraded) {
+ 				netdev_warn(netdev, "Link Speed was downgraded by SmartSpeed\n");
++				/* velo5x0-bsp (202): on an Edge 5x0 WAN port whose
++				 * partner offers 1000BASE-T full, renegotiate once
++				 * instead of bringing the carrier up at the lower speed
++				 */
++				if (igb_vc_downshift_retry(adapter))
++					goto vc_renegotiating;
++			}
+ 
+ 			/* check for thermal sensor event */
+ 			if (igb_thermal_sensor_event(hw,
+@@ -5638,6 +5647,8 @@
+ 					  round_jiffies(jiffies + 2 * HZ));
+ 		}
+ 	} else {
++		/* velo5x0-bsp (202): a real link loss re-arms the one retry */
++		igb_vc_downshift_nolink(adapter);
+ 		if (netif_carrier_ok(netdev)) {
+ 			adapter->link_speed = 0;
+ 			adapter->link_duplex = 0;
+@@ -5684,6 +5695,7 @@
+ 		}
+ 	}
+ 
++vc_renegotiating:
+ 	spin_lock(&adapter->stats64_lock);
+ 	igb_update_stats(adapter);
+ 	spin_unlock(&adapter->stats64_lock);
+diff -ruN a/drivers/net/ethernet/intel/igb/igb_vc.c b/drivers/net/ethernet/intel/igb/igb_vc.c
+--- a/drivers/net/ethernet/intel/igb/igb_vc.c	2026-11-29 13:35:12.658843922 -0800
++++ b/drivers/net/ethernet/intel/igb/igb_vc.c	2026-11-29 13:45:02.289580539 -0800
+@@ -324,3 +324,73 @@
+ 		dev_spec->vc_ext_bus = NULL;
+ 	}
+ }
++
++/* velo5x0-bsp (patch 202): one renegotiation after a downshift.
++ *
++ * The 88E1514 on an Edge 5x0 WAN port runs Marvell downshift (enabled 6x by
++ * stock igb_copper_link_setup_m88_gen2).  Measured on an Edge 520 (GE2,
++ * 2026-11-29): after the port has been without link for 60 s or more, the
++ * first link attempt downshifts to 100 within about 2.9 s whatever the
++ * downshift counter, with a partner that offers 1000BASE-T full; one
++ * renegotiation then gives 1000/full.  So: when igb reports a downshift on
++ * an external-PHY port and the partner's 1000BASE-T status (reg 10 bit 11)
++ * says it can do 1000 full, soft-reset the PHY once (it keeps its settings,
++ * including downshift, and restarts autonegotiation) and keep the carrier
++ * down.  The flag allows one try per link-up: it is cleared only by a real
++ * link loss (carrier was up), by igb_down(), or when the port has had no
++ * link at all for IGB_VC_DS_NOLINK_REARM after the try.  A genuine 2-pair
++ * cable therefore downshifts again on the second attempt and comes up at
++ * 100 with exactly one retry.  Downshift itself stays enabled.
++ *
++ * Called from igb_watchdog_task (process context, so the external MDIO
++ * accessors may sleep).
++ */
++#define IGB_VC_SR_1000T_LP_FD_CAPS	0x0800	/* reg 10 bit 11: LP 1000T FD */
++#define IGB_VC_DS_NOLINK_REARM		(20 * HZ)
++
++bool igb_vc_downshift_retry(struct igb_adapter *adapter)
++{
++	struct e1000_hw *hw = &adapter->hw;
++	struct e1000_dev_spec_82575 *dev_spec = &hw->dev_spec._82575;
++	u16 lp1000 = 0, ctrl = 0;
++
++	if (dev_spec->vc_role != IGB_VC_ROLE_EXTPHY || !hw->phy.speed_downgraded)
++		return false;
++	if (dev_spec->vc_ds_retried)
++		return false;
++	if (hw->phy.ops.read_reg(hw, PHY_1000T_STATUS, &lp1000) ||
++	    !(lp1000 & IGB_VC_SR_1000T_LP_FD_CAPS))
++		return false;
++	if (hw->phy.ops.read_reg(hw, PHY_CONTROL, &ctrl))
++		return false;
++
++	/* set before the write: a failed write still uses up the one try */
++	dev_spec->vc_ds_retried = true;
++	dev_spec->vc_ds_retry_at = jiffies;
++	netdev_info(adapter->netdev,
++		    "vc: downshift with 1000-capable partner; renegotiating once\n");
++
++	ctrl |= MII_CR_RESET | MII_CR_AUTO_NEG_EN | MII_CR_RESTART_AUTO_NEG;
++	if (hw->phy.ops.write_reg(hw, PHY_CONTROL, ctrl)) {
++		netdev_warn(adapter->netdev,
++			    "vc: renegotiation write failed; staying at the downshifted speed\n");
++		return false;
++	}
++	udelay(1);
++	/* make the next watchdog pass read the PHY again instead of trusting
++	 * the link seen above
++	 */
++	hw->mac.get_link_status = true;
++	return true;
++}
++
++void igb_vc_downshift_nolink(struct igb_adapter *adapter)
++{
++	struct e1000_dev_spec_82575 *dev_spec = &adapter->hw.dev_spec._82575;
++
++	if (!dev_spec->vc_ds_retried)
++		return;
++	if (netif_carrier_ok(adapter->netdev) ||
++	    time_after(jiffies, dev_spec->vc_ds_retry_at + IGB_VC_DS_NOLINK_REARM))
++		dev_spec->vc_ds_retried = false;
++}

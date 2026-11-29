@@ -55,6 +55,13 @@ Not lifted, though the spec's lift list (VBSP-DES-4) names it:
   - moves igb's PHY-info refresh from its timer (softirq) to a work item,
     which `igb_down` and `igb_remove` cancel;
   - unregisters the buses after `unregister_netdev`.
+- `dkms/igb-vc/patches/202-velo5x0-bsp-downshift-renegotiate-once.patch` (GPL-2.0, 0.5.2):
+  applied after patch 201. When igb reports a downshift on an Edge 5x0 WAN port
+  (external 88E1514) and the partner's 1000BASE-T status (PHY register 10, bit 11)
+  says it can do 1000 full, igb soft-resets the PHY once to renegotiate instead of
+  bringing the link up at 100. One retry per link-up (a per-adapter flag, cleared
+  on a real link loss, in `igb_down`, or after 20 s with no link); downshift
+  itself stays enabled.
 
 ## Facts taken from documents (not code)
 

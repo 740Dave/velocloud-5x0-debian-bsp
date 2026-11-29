@@ -1,5 +1,28 @@
 # velo5x0-bsp changelog
 
+## 0.5.2 (2026-11-29)
+
+Tested on hardware: one Edge 520 (ge2, 2026-11-29). In a 10-cycle test, every
+link-up downshifted to 100 first, igb retried once, and the port came up at
+1000/full each time.
+
+- GE1/GE2: renegotiate once after a downshift to a 1000-capable partner (igb
+  patch 202). Seen on a VeloCloud Edge 520 (ge2, 2026-11-29): after a port has
+  been without link for 60 s or more, its Marvell 88E1514 downshifts to 100 on
+  the first link attempt (in about 2.9 s), although the partner offers
+  1000BASE-T full; `ethtool -r` afterwards gives 1000/full. Now, when igb logs
+  "Link Speed was downgraded by SmartSpeed" on a GE port and PHY register 10
+  bit 11 shows the partner can do 1000 full, igb soft-resets the PHY once
+  (autonegotiation restarts; the PHY keeps its settings) and logs
+  "vc: downshift with 1000-capable partner; renegotiating once". igb still
+  logs "Link is Up 100 Mbps" briefly before the retry, so the carrier does
+  come up at 100 for a moment (about 3 s here) before the link returns at
+  1000. One retry per link-up: a per-adapter flag is
+  set when the retry is issued and cleared only on a real link loss, by an
+  interface down/reset, or after 20 s with no link. Downshift stays enabled,
+  so a cable with only two working pairs still links at 100, after exactly one
+  retry. The fan, the switch and the packaging are unchanged.
+
 ## 0.5.1 (2026-11-25)
 
 Tested on hardware: one Edge 540 (Debian 13, kernel 6.12.118+velo5x0dsa1),
